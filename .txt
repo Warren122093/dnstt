@@ -1,0 +1,210 @@
+cat << 'EOF' > /usr/local/bin/menu
+#!/bin/bash
+
+# ==================================================
+#  SLOWDNS (DNSTT) - LOW RAM VERSION
+#  MADE BY HARLEYQUINN
+# ==================================================
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+YELLOW='\033[1;33m'
+MAGENTA='\033[0;35m'
+NC='\033[0m'
+
+CONFIG_FILE="/etc/dnstt-config"
+SERVICE_FILE="/etc/systemd/system/dnstt.service"
+
+if [[ $EUID -ne 0 ]]; then
+   echo -e "${RED}Error: Run as root.${NC}"
+   exit 1
+fi
+
+# ================= USER MANAGEMENT =================
+
+create_user() {
+    echo -e "${CYAN}--- Create New User ---${NC}"
+    read -p "Username: " USERNAME
+    if id "$USERNAME" &>/dev/null; then
+        echo -e "${RED}User exists!${NC}"; read -p "Press Enter..."; return
+    fi
+    read -p "Password: " PASSWORD
+    read -p "Days until expiry: " DAYS
+    EXP_DATE=$(date -d "+$DAYS days" +"%Y-%m-%d")
+    useradd -M -s /bin/false -e "$EXP_DATE" "$USERNAME"
+    echo "$USERNAME:$PASSWORD" | chpasswd
+    echo -e "${GREEN}User Created!${NC}"
+    read -p "Press Enter..."
+}
+
+delete_user() {
+    read -p "Username to delete: " USERNAME
+    if id "$USERNAME" &>/dev/null; then
+        userdel -f "$USERNAME"
+        echo -e "${GREEN}Deleted.${NC}"
+    else
+        echo -e "${RED}Not found.${NC}"
+    fi
+    read -p "Press Enter..."
+}
+
+renew_user() {
+    read -p "Username to renew: " USERNAME
+    if id "$USERNAME" &>/dev/null; then
+        read -p "Add Days: " DAYS
+        NEW_DATE=$(date -d "+$DAYS days" +"%Y-%m-%d")
+        chage -E "$NEW_DATE" "$USERNAME"
+        echo -e "${GREEN}Renewed until $NEW_DATE${NC}"
+    else
+        echo -e "${RED}Not found.${NC}"
+    fi
+    read -p "Press Enter..."
+}
+
+list_users() {
+    echo -e "${YELLOW}User          Expiry${NC}"
+    echo "--------------------------"
+    while IFS=: read -r username _ uid _ _ _ shell; do
+        if [[ "$shell" == "/bin/false" ]]; then
+            EXP=$(chage -l "$username" | grep "Account expires" | cut -d: -f2 | xargs)
+            echo -e "$username \t $EXP"
+        fi
+    done < /etc/passwd
+    read -p "Press Enter..."
+}
+
+# ================= SERVER SETUP =================
+
+install_dnstt() {
+    echo -e "${BLUE}1. Updating System...${NC}"
+    export DEBIAN_FRONTEND=noninteractive
+    apt update
+    apt install wget iptables iptables-persistent netfilter-persistent ufw unzip -y
+
+    echo -e "${BLUE}2. Enabling SSH Password Auth...${NC}"
+    sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config
+    sed -i 's/#PasswordAuthentication yes/PasswordAuthentication yes/g' /etc/ssh/sshd_config
+    service ssh restart
+
+    echo -e "${BLUE}3. Downloading Pre-Compiled DNSTT...${NC}"
+    cd /tmp
+    ARCH=$(uname -m)
+    if [[ "$ARCH" == "x86_64" ]]; then
+        wget -O dnstt-server https://github.com/eoam/dnstt-binary/raw/main/linux-amd64/dnstt-server
+    elif [[ "$ARCH" == "aarch64" ]]; then
+        wget -O dnstt-server https://github.com/eoam/dnstt-binary/raw/main/linux-arm64/dnstt-server
+    else
+        echo -e "${RED}Unsupported Architecture: $ARCH${NC}"
+        return
+    fi
+    chmod +x dnstt-server
+    mv dnstt-server /usr/local/bin/
+
+    echo -e "${GREEN}Installation Complete!${NC}"
+    read -p "Press Enter..."
+}
+
+configure_dnstt() {
+    echo -e "${CYAN}--- Configure Domain ---${NC}"
+    read -p "Enter your NS Domain (e.g., t.example.com): " NS_DOMAIN
+    if [[ -z "$NS_DOMAIN" ]]; then echo -e "${RED}Invalid domain.${NC}"; return; fi
+
+    KEYS=$(/usr/local/bin/dnstt-server -gen-key)
+    PRIV_KEY=$(echo "$KEYS" | grep "Private key:" | cut -d ' ' -f 3)
+    PUB_KEY=$(echo "$KEYS" | grep "Public key:" | cut -d ' ' -f 3)
+
+    echo "NS_DOMAIN=$NS_DOMAIN" > $CONFIG_FILE
+    echo "PRIV_KEY=$PRIV_KEY" >> $CONFIG_FILE
+    echo "PUB_KEY=$PUB_KEY" >> $CONFIG_FILE
+    echo -e "${GREEN}Saved!${NC}"
+    read -p "Press Enter..."
+}
+
+start_dnstt() {
+    if [[ ! -f "$CONFIG_FILE" ]]; then echo -e "${RED}Configure first!${NC}"; return; fi
+    source $CONFIG_FILE
+
+    if command -v ufw > /dev/null; then 
+        ufw allow 53/udp; ufw allow 5300/udp; ufw allow 22/tcp; ufw reload
+    fi
+
+    cat <<EOF > $SERVICE_FILE
+[Unit]
+Description=DNSTT Server
+After=network.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/dnstt-server -udp :5300 -privkey $PRIV_KEY $NS_DOMAIN 127.0.0.1:22
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable dnstt
+    systemctl restart dnstt
+
+    INTF=$(ip route get 8.8.8.8 | awk -- '{print $5}')
+    iptables -t nat -D PREROUTING -i $INTF -p udp --dport 53 -j REDIRECT --to-port 5300 2>/dev/null
+    iptables -t nat -I PREROUTING -i $INTF -p udp --dport 53 -j REDIRECT --to-port 5300
+    netfilter-persistent save
+
+    echo -e "${GREEN}Server Started!${NC}"
+    read -p "Press Enter..."
+}
+
+show_info() {
+    if [[ -f "$CONFIG_FILE" ]]; then
+        source $CONFIG_FILE
+        echo -e "${CYAN}--- Connection Info ---${NC}"
+        echo -e "Domain    : ${GREEN}$NS_DOMAIN${NC}"
+        echo -e "Public Key: ${GREEN}$PUB_KEY${NC}"
+    else
+        echo -e "${RED}Not Configured.${NC}"
+    fi
+    read -p "Press Enter..."
+}
+
+# ================= MENU =================
+
+while true; do
+    clear
+    echo -e "${MAGENTA}=================================${NC}"
+    echo -e "${MAGENTA}       MADE BY HARLEYQUINN       ${NC}"
+    echo -e "${CYAN}   SLOWDNS MANAGER (LOW RAM)     ${NC}"
+    echo -e "${MAGENTA}=================================${NC}"
+    echo -e "${YELLOW}[ ACCOUNTS ]${NC}"
+    echo -e "1) Create User"
+    echo -e "2) Delete User"
+    echo -e "3) Renew User"
+    echo -e "4) List Users"
+    echo -e "${BLUE}[ SERVER ]${NC}"
+    echo -e "5) Install Script (NO BUILD)"
+    echo -e "6) Configure Domain"
+    echo -e "7) Start Server"
+    echo -e "8) Show Public Key"
+    echo -e "0) Exit"
+    echo -e "${MAGENTA}=================================${NC}"
+    read -p "Select: " choice
+
+    case $choice in
+        1) create_user ;;
+        2) delete_user ;;
+        3) renew_user ;;
+        4) list_users ;;
+        5) install_dnstt ;;
+        6) configure_dnstt ;;
+        7) start_dnstt ;;
+        8) show_info ;;
+        0) exit 0 ;;
+        *) echo "Invalid" ; sleep 1 ;;
+    esac
+done
+EOF
+chmod +x /usr/local/bin/menu
